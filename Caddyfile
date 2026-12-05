@@ -1,0 +1,9 @@
+:{$PORT:10000} {
+    @backend path /_event* /ping* /_upload* /api*
+    handle @backend {
+        reverse_proxy localhost:8000
+    }
+    handle {
+        reverse_proxy localhost:3000
+    }
+}
