@@ -1204,7 +1204,6 @@ class AppState(rx.State):
             target = self.armory_input.strip()
             fallback_name = (
                 self.armory_char_fallback.strip()
-                or (self.current_character.name if self.current_character else "")
             )
             cid = self.selected_char_id
 

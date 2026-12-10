@@ -46,12 +46,13 @@ def _slugify_realm(realm_name: str) -> str:
 
 
 def parse_armory_target(
-    armory_url_or_realm: str,
-    character_name: str = "",
+    armory_url_or_name: str,
+    secondary_input: str = "",
     default_region: str = "us",
 ) -> tuple[str, str, str, str]:
-    """Extrae (region, realm_slug, character_slug, namespace_prefix) usando urlparse."""
-    raw = armory_url_or_realm.strip()
+    """Extrae (region, realm_slug, character_slug, namespace_prefix) incluso sin reino en la URL."""
+    raw = armory_url_or_name.strip()
+    extra = secondary_input.strip()
     lower_raw = raw.lower()
 
     if "://" in raw or "blizzard.com" in lower_raw:
@@ -61,42 +62,42 @@ def parse_armory_target(
 
         if "character" not in lower_segments:
             raise ValueError(
-                "La URL pegada no apunta a un personaje. Debe terminar en /character/<reino>/<personaje>."
+                "La URL pegada no apunta a un personaje (/character/<personaje>)."
             )
 
         char_idx = lower_segments.index("character")
         after_char = segments[char_idx + 1 :]
         before_char = lower_segments[:char_idx]
 
-        # Soporta tanto /forever/us/armory/character/<reino>/<pj> como /character/us/<reino>/<pj>
-        if len(after_char) >= 3 and after_char[0].lower() in VALID_REGIONS:
-            region = after_char[0].lower()
-            realm_raw = after_char[1]
-            char_raw = after_char[2]
-        elif len(after_char) >= 2:
-            region = next(
-                (seg for seg in before_char if seg in VALID_REGIONS),
-                default_region.strip().lower() or "us",
-            )
-            realm_raw = after_char[0]
-            char_raw = after_char[1]
-        else:
-            raise ValueError(
-                "Falta el reino o el nombre del personaje al final de la URL (/character/<reino>/<personaje>)."
-            )
-
+        region = next(
+            (seg for seg in before_char if seg in VALID_REGIONS),
+            default_region.strip().lower() or "us",
+        )
         flavor = next(
             (seg for seg in before_char if seg in FLAVOR_TO_NAMESPACE_PREFIX),
             "forever",
         )
         ns_prefix = FLAVOR_TO_NAMESPACE_PREFIX[flavor]
-        return region, _slugify_realm(realm_raw), char_raw.lower(), ns_prefix
 
-    # Entrada manual: reino en primer campo y nombre en segundo campo
+        if len(after_char) >= 3 and after_char[0].lower() in VALID_REGIONS:
+            region = after_char[0].lower()
+            return region, _slugify_realm(after_char[1]), after_char[2].lower(), ns_prefix
+
+        if len(after_char) >= 2:
+            return region, _slugify_realm(after_char[0]), after_char[1].lower(), ns_prefix
+
+        if len(after_char) == 1:
+            # URL sin reino: .../armory/character/<personaje>
+            realm_slug = _slugify_realm(extra) if extra else ""
+            return region, realm_slug, after_char[0].lower(), ns_prefix
+
+        raise ValueError("Falta el nombre del personaje al final de la URL de Armeria.")
+
+    # Entrada directa sin URL: si solo hay un campo, se asume nombre del personaje
     region = default_region.strip().lower() or "us"
-    realm_slug = _slugify_realm(raw)
-    char_slug = character_name.strip().lower()
-    return region, realm_slug, char_slug, "profile-classic1x"
+    if raw and not extra:
+        return region, "", raw.lower(), "profile-classic1x"
+    return region, _slugify_realm(raw), extra.lower(), "profile-classic1x"
 
 
 def _get_blizzard_token(client: httpx.Client, client_id: str, client_secret: str) -> str:
@@ -109,9 +110,31 @@ def _get_blizzard_token(client: httpx.Client, client_id: str, client_secret: str
     return resp.json()["access_token"]
 
 
+def _discover_realm_slugs(
+    client: httpx.Client,
+    region: str,
+    profile_ns_prefix: str,
+    headers: dict,
+) -> list[str]:
+    """Consulta los slugs de reinos disponibles en Blizzard para esa rama y region."""
+    dynamic_prefix = profile_ns_prefix.replace("profile", "dynamic", 1)
+    resp = client.get(
+        f"https://{region}.api.blizzard.com/data/wow/realm/index",
+        params={"namespace": f"{dynamic_prefix}-{region}", "locale": "es_ES"},
+        headers=headers,
+    )
+    if resp.status_code != 200:
+        return []
+    return [
+        realm.get("slug", "")
+        for realm in resp.json().get("realms", [])
+        if realm.get("slug")
+    ]
+
+
 def fetch_blizzard_armory_data(
-    armory_url_or_realm: str,
-    character_name: str = "",
+    armory_url_or_name: str,
+    secondary_input: str = "",
     region: str = "us",
     locale: str = "es_ES",
 ) -> dict:
@@ -123,15 +146,12 @@ def fetch_blizzard_armory_data(
             "Faltan BLIZZARD_CLIENT_ID o BLIZZARD_CLIENT_SECRET en las variables de entorno."
         )
 
-    reg, realm_slug, char_slug, primary_ns = parse_armory_target(
-        armory_url_or_realm, character_name, region
+    reg, explicit_realm, char_slug, primary_ns = parse_armory_target(
+        armory_url_or_name, secondary_input, region
     )
-    if not realm_slug or not char_slug:
-        raise ValueError(
-            "Pega la URL completa de la Armeria o ingresa el reino y el nombre del personaje."
-        )
+    if not char_slug:
+        raise ValueError("Indica la URL de la Armeria o el nombre del personaje.")
 
-    base_url = f"https://{reg}.api.blizzard.com/profile/wow/character/{realm_slug}/{char_slug}"
     candidate_prefixes = list(
         dict.fromkeys([primary_ns, "profile-classic1x", "profile-classic", "profile"])
     )
@@ -142,26 +162,49 @@ def fetch_blizzard_armory_data(
 
         eq_payload = None
         matched_ns = f"{primary_ns}-{reg}"
+        matched_realm = explicit_realm or "forever"
+        discovered_all: list[str] = []
 
         for ns_prefix in candidate_prefixes:
             namespace = f"{ns_prefix}-{reg}"
             params = {"namespace": namespace, "locale": locale}
-            eq_resp = client.get(f"{base_url}/equipment", params=params, headers=headers)
-            if eq_resp.status_code == 200:
-                eq_payload = eq_resp.json()
-                matched_ns = namespace
+
+            if explicit_realm:
+                realms_to_try = [explicit_realm]
+            else:
+                discovered = _discover_realm_slugs(client, reg, ns_prefix, headers)
+                discovered_all.extend(r for r in discovered if r not in discovered_all)
+                realms_to_try = list(dict.fromkeys(["forever"] + discovered[:15]))
+
+            for realm_slug in realms_to_try:
+                url = (
+                    f"https://{reg}.api.blizzard.com/profile/wow/character/"
+                    f"{realm_slug}/{char_slug}/equipment"
+                )
+                eq_resp = client.get(url, params=params, headers=headers)
+                if eq_resp.status_code == 200:
+                    eq_payload = eq_resp.json()
+                    matched_ns = namespace
+                    matched_realm = realm_slug
+                    break
+                if eq_resp.status_code != 404:
+                    eq_resp.raise_for_status()
+
+            if eq_payload is not None:
                 break
-            if eq_resp.status_code != 404:
-                eq_resp.raise_for_status()
 
         if eq_payload is None:
+            hint = (
+                f" Reinos detectados en {reg.upper()}: {', '.join(discovered_all[:10])}."
+                if discovered_all
+                else ""
+            )
             raise ValueError(
-                f"Personaje '{char_slug}' no encontrado en el reino '{realm_slug}' ({reg.upper()}). "
-                "Verifica que en la URL el orden sea .../character/<reino>/<personaje>."
+                f"Personaje '{char_slug}' no encontrado en la API de Blizzard ({reg.upper()}).{hint}"
             )
 
         spec_resp = client.get(
-            f"{base_url}/specializations",
+            f"https://{reg}.api.blizzard.com/profile/wow/character/{matched_realm}/{char_slug}/specializations",
             params={"namespace": matched_ns, "locale": locale},
             headers=headers,
         )
@@ -215,7 +258,7 @@ def fetch_blizzard_armory_data(
         if summary.strip():
             active_sets.append(summary.strip())
 
-    # 3. Procesar talentos (soporta Classic Era specialization_groups y Retail loadouts)
+    # 3. Procesar talentos
     active_spec_name = ""
     selected_talents: list[dict] = []
 
@@ -278,14 +321,14 @@ def fetch_blizzard_armory_data(
 
 def sync_character_armory_to_db(
     character_id: int,
-    armory_url_or_realm: str,
-    character_name: str = "",
+    armory_url_or_name: str,
+    secondary_input: str = "",
     region: str = "us",
 ) -> dict:
     """Actualiza GearItem, TalentStep y ServerRule en Neon."""
     data = fetch_blizzard_armory_data(
-        armory_url_or_realm=armory_url_or_realm,
-        character_name=character_name,
+        armory_url_or_name=armory_url_or_name,
+        secondary_input=secondary_input,
         region=region,
     )
     items = data["items"]
