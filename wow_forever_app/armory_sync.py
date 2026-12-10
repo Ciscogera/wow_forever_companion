@@ -1,7 +1,7 @@
 import os
 import re
 import unicodedata
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse
 import httpx
 import reflex as rx
 from sqlmodel import delete, select
@@ -35,6 +35,8 @@ FLAVOR_TO_NAMESPACE_PREFIX = {
     "worldsoul": "profile",
 }
 
+VALID_REGIONS = {"us", "eu", "kr", "tw"}
+
 
 def _slugify_realm(realm_name: str) -> str:
     normalized = unicodedata.normalize("NFKD", realm_name.strip().lower())
@@ -48,34 +50,47 @@ def parse_armory_target(
     character_name: str = "",
     default_region: str = "us",
 ) -> tuple[str, str, str, str]:
-    """Extrae (region, realm_slug, character_slug, namespace_prefix) desde URL o texto."""
+    """Extrae (region, realm_slug, character_slug, namespace_prefix) usando urlparse."""
     raw = armory_url_or_realm.strip()
+    lower_raw = raw.lower()
 
-    # Formato web actual: /es-es/forever/us/armory/character/mushopelo/pechoalbino
-    web_match = re.search(
-        r"/(?:(forever|worldsoul|classic)/)?([a-z]{2})/armory/character/([^/]+)/([^/?#]+)",
-        raw,
-        flags=re.IGNORECASE,
-    )
-    if web_match:
-        flavor = (web_match.group(1) or "forever").lower()
-        ns_prefix = FLAVOR_TO_NAMESPACE_PREFIX.get(flavor, "profile-classic1x")
-        region = web_match.group(2).lower()
-        realm_slug = _slugify_realm(unquote(web_match.group(3)))
-        char_slug = unquote(web_match.group(4)).strip().lower()
-        return region, realm_slug, char_slug, ns_prefix
+    if "://" in raw or "blizzard.com" in lower_raw:
+        parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+        segments = [unquote(seg).strip() for seg in parsed.path.split("/") if seg.strip()]
+        lower_segments = [seg.lower() for seg in segments]
 
-    # Formato alternativo: /character/us/mushopelo/pechoalbino
-    alt_match = re.search(
-        r"/character/([a-z]{2})/([^/]+)/([^/?#]+)",
-        raw,
-        flags=re.IGNORECASE,
-    )
-    if alt_match:
-        region = alt_match.group(1).lower()
-        realm_slug = _slugify_realm(unquote(alt_match.group(2)))
-        char_slug = unquote(alt_match.group(3)).strip().lower()
-        return region, realm_slug, char_slug, "profile-classic1x"
+        if "character" not in lower_segments:
+            raise ValueError(
+                "La URL pegada no apunta a un personaje. Debe terminar en /character/<reino>/<personaje>."
+            )
+
+        char_idx = lower_segments.index("character")
+        after_char = segments[char_idx + 1 :]
+        before_char = lower_segments[:char_idx]
+
+        # Soporta tanto /forever/us/armory/character/<reino>/<pj> como /character/us/<reino>/<pj>
+        if len(after_char) >= 3 and after_char[0].lower() in VALID_REGIONS:
+            region = after_char[0].lower()
+            realm_raw = after_char[1]
+            char_raw = after_char[2]
+        elif len(after_char) >= 2:
+            region = next(
+                (seg for seg in before_char if seg in VALID_REGIONS),
+                default_region.strip().lower() or "us",
+            )
+            realm_raw = after_char[0]
+            char_raw = after_char[1]
+        else:
+            raise ValueError(
+                "Falta el reino o el nombre del personaje al final de la URL (/character/<reino>/<personaje>)."
+            )
+
+        flavor = next(
+            (seg for seg in before_char if seg in FLAVOR_TO_NAMESPACE_PREFIX),
+            "forever",
+        )
+        ns_prefix = FLAVOR_TO_NAMESPACE_PREFIX[flavor]
+        return region, _slugify_realm(realm_raw), char_raw.lower(), ns_prefix
 
     # Entrada manual: reino en primer campo y nombre en segundo campo
     region = default_region.strip().lower() or "us"
@@ -108,7 +123,7 @@ def fetch_blizzard_armory_data(
             "Faltan BLIZZARD_CLIENT_ID o BLIZZARD_CLIENT_SECRET en las variables de entorno."
         )
 
-    reg, realm_slug, char_slug, ns_prefix = parse_armory_target(
+    reg, realm_slug, char_slug, primary_ns = parse_armory_target(
         armory_url_or_realm, character_name, region
     )
     if not realm_slug or not char_slug:
@@ -117,23 +132,38 @@ def fetch_blizzard_armory_data(
         )
 
     base_url = f"https://{reg}.api.blizzard.com/profile/wow/character/{realm_slug}/{char_slug}"
-    params = {"namespace": f"{ns_prefix}-{reg}", "locale": locale}
+    candidate_prefixes = list(
+        dict.fromkeys([primary_ns, "profile-classic1x", "profile-classic", "profile"])
+    )
 
     with httpx.Client(timeout=20.0) as client:
         token = _get_blizzard_token(client, client_id, client_secret)
         headers = {"Authorization": f"Bearer {token}"}
 
-        eq_resp = client.get(f"{base_url}/equipment", params=params, headers=headers)
-        if eq_resp.status_code == 404:
+        eq_payload = None
+        matched_ns = f"{primary_ns}-{reg}"
+
+        for ns_prefix in candidate_prefixes:
+            namespace = f"{ns_prefix}-{reg}"
+            params = {"namespace": namespace, "locale": locale}
+            eq_resp = client.get(f"{base_url}/equipment", params=params, headers=headers)
+            if eq_resp.status_code == 200:
+                eq_payload = eq_resp.json()
+                matched_ns = namespace
+                break
+            if eq_resp.status_code != 404:
+                eq_resp.raise_for_status()
+
+        if eq_payload is None:
             raise ValueError(
-                f"Personaje '{char_slug}' no encontrado en el reino '{realm_slug}' "
-                f"({ns_prefix}-{reg})."
+                f"Personaje '{char_slug}' no encontrado en el reino '{realm_slug}' ({reg.upper()}). "
+                "Verifica que en la URL el orden sea .../character/<reino>/<personaje>."
             )
-        eq_resp.raise_for_status()
-        eq_payload = eq_resp.json()
 
         spec_resp = client.get(
-            f"{base_url}/specializations", params=params, headers=headers
+            f"{base_url}/specializations",
+            params={"namespace": matched_ns, "locale": locale},
+            headers=headers,
         )
         spec_payload = spec_resp.json() if spec_resp.status_code == 200 else {}
 
