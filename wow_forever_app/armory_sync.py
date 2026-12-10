@@ -27,6 +27,8 @@ SLOT_MAP = {
     "RANGED": "A distancia / Reliquia",
 }
 
+VALID_QUALITIES = {"common", "uncommon", "rare", "epic", "legendary", "heirloom"}
+
 
 def _slugify_realm(realm_name: str) -> str:
     normalized = unicodedata.normalize("NFKD", realm_name.strip().lower())
@@ -123,7 +125,8 @@ def fetch_blizzard_armory_data(
         )
         item_name = entry.get("name", "Objeto desconocido")
         ilvl = entry.get("level", {}).get("value", 0)
-        quality = entry.get("quality", {}).get("name", "")
+        raw_quality = entry.get("quality", {}).get("type", "uncommon").lower()
+        quality = raw_quality if raw_quality in VALID_QUALITIES else "uncommon"
         set_name = entry.get("set", {}).get("item_set", {}).get("name", "")
         enchants = [
             e.get("display_string", "")
@@ -161,7 +164,6 @@ def fetch_blizzard_armory_data(
     # 3. Procesar especializacion y talentos activos
     active_spec_name = spec_payload.get("active_specialization", {}).get("name", "")
     hero_tree_name = ""
-    loadout_code = ""
     selected_talents: list[dict] = []
 
     for spec_entry in spec_payload.get("specializations", []):
@@ -170,14 +172,13 @@ def fetch_blizzard_armory_data(
         for loadout in spec_entry.get("loadouts", []):
             if not loadout.get("is_active"):
                 continue
-            loadout_code = loadout.get("talent_loadout_code", "")
             hero_tree_name = loadout.get("selected_hero_talent_tree", {}).get(
                 "name", ""
             )
             for branch_key, branch_label in (
                 ("selected_class_talents", "Clase"),
-                ("selected_spec_talents", "Especializacion"),
-                ("selected_hero_talents", "Heroe"),
+                ("selected_spec_talents", active_spec_name or "Especialización"),
+                ("selected_hero_talents", hero_tree_name or "Talentos Heroicos"),
             ):
                 for tal in loadout.get(branch_key, []):
                     t_name = tal.get("tooltip", {}).get("talent", {}).get("name", "")
@@ -185,9 +186,9 @@ def fetch_blizzard_armory_data(
                     if t_name:
                         selected_talents.append(
                             {
-                                "branch": branch_label,
-                                "name": t_name,
-                                "rank": rank,
+                                "tree_name": branch_label,
+                                "talent_name": t_name,
+                                "ranks": f"Rango {rank}",
                             }
                         )
 
@@ -197,7 +198,6 @@ def fetch_blizzard_armory_data(
         "active_sets": active_sets,
         "active_spec": active_spec_name,
         "hero_tree": hero_tree_name,
-        "loadout_code": loadout_code,
         "talents": selected_talents,
     }
 
@@ -208,7 +208,7 @@ def sync_character_armory_to_db(
     character_name: str = "",
     region: str = "us",
 ) -> dict:
-    """Actualiza GearItem, TalentStep y reglas de sets en Neon."""
+    """Actualiza GearItem, TalentStep y ServerRule en Neon respetando models.py."""
     data = fetch_blizzard_armory_data(
         armory_url_or_realm=armory_url_or_realm,
         character_name=character_name,
@@ -222,7 +222,7 @@ def sync_character_armory_to_db(
         raise ValueError("La Armeria devolvio 0 objetos equipados.")
 
     with rx.session() as session:
-        # Actualizar piezas principales
+        # 1. Reemplazar piezas del rol principal (role_set="primary")
         session.execute(
             delete(GearItem).where(
                 GearItem.character_id == character_id,
@@ -235,52 +235,46 @@ def sync_character_armory_to_db(
                 hints.append(f"Set: {it['set_name']}")
             if it["enchants"]:
                 hints.append(", ".join(it["enchants"]))
-            if it["quality"]:
-                hints.append(it["quality"])
 
-            gear_kwargs = {
-                "character_id": character_id,
-                "slot": it["slot"],
-                "role_set": "primary",
-                "audit_status": "acceptable",
-                "upgrade_target": "",
-                "source_hint": " | ".join(hints) or "Armeria Blizzard",
-            }
-            if "item_name" in GearItem.model_fields:
-                gear_kwargs["item_name"] = it["name"]
-            elif "name" in GearItem.model_fields:
-                gear_kwargs["name"] = it["name"]
+            display_name = (
+                f"{it['name']} (iLvl {it['item_level']})"
+                if it["item_level"] > 0
+                else it["name"]
+            )
 
-            if "item_level" in GearItem.model_fields:
-                gear_kwargs["item_level"] = it["item_level"]
+            session.add(
+                GearItem(
+                    character_id=character_id,
+                    slot=it["slot"],
+                    item_name=display_name,
+                    quality=it["quality"],
+                    role_set="primary",
+                    audit_status="acceptable",
+                    upgrade_target="",
+                    source_hint=" | ".join(hints) or "Sincronizado desde Armeria Blizzard",
+                )
+            )
 
-            session.add(GearItem(**gear_kwargs))
-
-        # Actualizar talentos si la API devolvio nodos activos
+        # 2. Actualizar talentos activos en TalentStep
         if talents:
             session.execute(
                 delete(TalentStep).where(TalentStep.character_id == character_id)
             )
+            spec_note = data["active_spec"] or "Armeria Blizzard"
             for idx, tal in enumerate(talents, start=1):
-                tal_kwargs = {"character_id": character_id}
-                label = f"[{tal['branch']}] {tal['name']} (Rango {tal['rank']})"
-                if "talent_name" in TalentStep.model_fields:
-                    tal_kwargs["talent_name"] = label
-                elif "name" in TalentStep.model_fields:
-                    tal_kwargs["name"] = label
-                elif "title" in TalentStep.model_fields:
-                    tal_kwargs["title"] = label
+                session.add(
+                    TalentStep(
+                        character_id=character_id,
+                        level_range=f"Nodo {idx}",
+                        tree_name=tal["tree_name"],
+                        talent_name=tal["talent_name"],
+                        ranks=tal["ranks"],
+                        impact_note=f"Build activa sincronizada ({spec_note})",
+                        is_unlocked=True,
+                    )
+                )
 
-                if "step_order" in TalentStep.model_fields:
-                    tal_kwargs["step_order"] = idx
-                if "is_unlocked" in TalentStep.model_fields:
-                    tal_kwargs["is_unlocked"] = True
-                if "notes" in TalentStep.model_fields:
-                    tal_kwargs["notes"] = data["active_spec"]
-
-                session.add(TalentStep(**tal_kwargs))
-
-        # Guardar resumen de sets y talentos como regla de contexto para Gemini
+        # 3. Guardar sets activos en ServerRule (usando category y content)
         context_parts = []
         if active_sets:
             context_parts.append("Sets activos: " + "; ".join(active_sets))
@@ -295,17 +289,20 @@ def sync_character_armory_to_db(
             existing = session.exec(
                 select(ServerRule).where(ServerRule.title == rule_title)
             ).first()
-            full_desc = " | ".join(context_parts)
+            full_content = " | ".join(context_parts)
             if existing:
-                existing.description = full_desc
+                existing.content = full_content
+                existing.active = True
                 session.add(existing)
             else:
-                r_kwargs = {"title": rule_title, "description": full_desc}
-                if "category" in ServerRule.model_fields:
-                    r_kwargs["category"] = "Armeria"
-                if "active" in ServerRule.model_fields:
-                    r_kwargs["active"] = True
-                session.add(ServerRule(**r_kwargs))
+                session.add(
+                    ServerRule(
+                        title=rule_title,
+                        category="mecanica",
+                        content=full_content,
+                        active=True,
+                    )
+                )
 
         session.commit()
 
