@@ -24,10 +24,16 @@ SLOT_MAP = {
     "TRINKET_2": "Abalorio 2",
     "MAIN_HAND": "Mano principal",
     "OFF_HAND": "Mano secundaria",
-    "RANGED": "A distancia / Reliquia",
+    "RANGED": "Ídolo / Reliquia / A distancia",
 }
 
 VALID_QUALITIES = {"common", "uncommon", "rare", "epic", "legendary", "heirloom"}
+
+FLAVOR_TO_NAMESPACE_PREFIX = {
+    "forever": "profile-classic1x",
+    "classic": "profile-classic",
+    "worldsoul": "profile",
+}
 
 
 def _slugify_realm(realm_name: str) -> str:
@@ -41,24 +47,41 @@ def parse_armory_target(
     armory_url_or_realm: str,
     character_name: str = "",
     default_region: str = "us",
-) -> tuple[str, str, str]:
-    """Extrae (region, realm_slug, character_slug) desde una URL de Armeria o desde reino + nombre."""
+) -> tuple[str, str, str, str]:
+    """Extrae (region, realm_slug, character_slug, namespace_prefix) desde URL o texto."""
     raw = armory_url_or_realm.strip()
-    match = re.search(
+
+    # Formato web actual: /es-es/forever/us/armory/character/mushopelo/pechoalbino
+    web_match = re.search(
+        r"/(?:(forever|worldsoul|classic)/)?([a-z]{2})/armory/character/([^/]+)/([^/?#]+)",
+        raw,
+        flags=re.IGNORECASE,
+    )
+    if web_match:
+        flavor = (web_match.group(1) or "forever").lower()
+        ns_prefix = FLAVOR_TO_NAMESPACE_PREFIX.get(flavor, "profile-classic1x")
+        region = web_match.group(2).lower()
+        realm_slug = _slugify_realm(unquote(web_match.group(3)))
+        char_slug = unquote(web_match.group(4)).strip().lower()
+        return region, realm_slug, char_slug, ns_prefix
+
+    # Formato alternativo: /character/us/mushopelo/pechoalbino
+    alt_match = re.search(
         r"/character/([a-z]{2})/([^/]+)/([^/?#]+)",
         raw,
         flags=re.IGNORECASE,
     )
-    if match:
-        region = match.group(1).lower()
-        realm_slug = _slugify_realm(unquote(match.group(2)))
-        char_slug = unquote(match.group(3)).strip().lower()
-        return region, realm_slug, char_slug
+    if alt_match:
+        region = alt_match.group(1).lower()
+        realm_slug = _slugify_realm(unquote(alt_match.group(2)))
+        char_slug = unquote(alt_match.group(3)).strip().lower()
+        return region, realm_slug, char_slug, "profile-classic1x"
 
+    # Entrada manual: reino en primer campo y nombre en segundo campo
     region = default_region.strip().lower() or "us"
     realm_slug = _slugify_realm(raw)
     char_slug = character_name.strip().lower()
-    return region, realm_slug, char_slug
+    return region, realm_slug, char_slug, "profile-classic1x"
 
 
 def _get_blizzard_token(client: httpx.Client, client_id: str, client_secret: str) -> str:
@@ -85,7 +108,7 @@ def fetch_blizzard_armory_data(
             "Faltan BLIZZARD_CLIENT_ID o BLIZZARD_CLIENT_SECRET en las variables de entorno."
         )
 
-    reg, realm_slug, char_slug = parse_armory_target(
+    reg, realm_slug, char_slug, ns_prefix = parse_armory_target(
         armory_url_or_realm, character_name, region
     )
     if not realm_slug or not char_slug:
@@ -94,7 +117,7 @@ def fetch_blizzard_armory_data(
         )
 
     base_url = f"https://{reg}.api.blizzard.com/profile/wow/character/{realm_slug}/{char_slug}"
-    params = {"namespace": f"profile-{reg}", "locale": locale}
+    params = {"namespace": f"{ns_prefix}-{reg}", "locale": locale}
 
     with httpx.Client(timeout=20.0) as client:
         token = _get_blizzard_token(client, client_id, client_secret)
@@ -103,7 +126,8 @@ def fetch_blizzard_armory_data(
         eq_resp = client.get(f"{base_url}/equipment", params=params, headers=headers)
         if eq_resp.status_code == 404:
             raise ValueError(
-                f"Personaje '{char_slug}' no encontrado en el reino '{realm_slug}' ({reg.upper()})."
+                f"Personaje '{char_slug}' no encontrado en el reino '{realm_slug}' "
+                f"({ns_prefix}-{reg})."
             )
         eq_resp.raise_for_status()
         eq_payload = eq_resp.json()
@@ -161,43 +185,63 @@ def fetch_blizzard_armory_data(
         if summary.strip():
             active_sets.append(summary.strip())
 
-    # 3. Procesar especializacion y talentos activos
-    active_spec_name = spec_payload.get("active_specialization", {}).get("name", "")
-    hero_tree_name = ""
+    # 3. Procesar talentos (soporta Classic Era specialization_groups y Retail loadouts)
+    active_spec_name = ""
     selected_talents: list[dict] = []
 
-    for spec_entry in spec_payload.get("specializations", []):
-        if spec_entry.get("specialization", {}).get("name") != active_spec_name:
-            continue
-        for loadout in spec_entry.get("loadouts", []):
-            if not loadout.get("is_active"):
+    if "specialization_groups" in spec_payload:
+        tree_summaries: list[str] = []
+        for group in spec_payload.get("specialization_groups", []):
+            if not group.get("is_active"):
                 continue
-            hero_tree_name = loadout.get("selected_hero_talent_tree", {}).get(
-                "name", ""
-            )
-            for branch_key, branch_label in (
-                ("selected_class_talents", "Clase"),
-                ("selected_spec_talents", active_spec_name or "Especialización"),
-                ("selected_hero_talents", hero_tree_name or "Talentos Heroicos"),
-            ):
-                for tal in loadout.get(branch_key, []):
-                    t_name = tal.get("tooltip", {}).get("talent", {}).get("name", "")
-                    rank = tal.get("rank", 1)
+            for tree in group.get("specializations", []):
+                t_tree_name = tree.get("specialization_name", "Rama")
+                spent = tree.get("spent_points", 0)
+                if spent:
+                    tree_summaries.append(f"{t_tree_name} ({spent})")
+                for tal in tree.get("talents", []):
+                    t_name = tal.get("talent", {}).get("name", "")
+                    rank = tal.get("talent_rank", 1)
                     if t_name:
                         selected_talents.append(
                             {
-                                "tree_name": branch_label,
+                                "tree_name": t_tree_name,
                                 "talent_name": t_name,
                                 "ranks": f"Rango {rank}",
                             }
                         )
+        active_spec_name = " / ".join(tree_summaries)
+    else:
+        active_spec_name = spec_payload.get("active_specialization", {}).get("name", "")
+        for spec_entry in spec_payload.get("specializations", []):
+            if spec_entry.get("specialization", {}).get("name") != active_spec_name:
+                continue
+            for loadout in spec_entry.get("loadouts", []):
+                if not loadout.get("is_active"):
+                    continue
+                hero_tree = loadout.get("selected_hero_talent_tree", {}).get("name", "")
+                for branch_key, branch_label in (
+                    ("selected_class_talents", "Clase"),
+                    ("selected_spec_talents", active_spec_name or "Especialización"),
+                    ("selected_hero_talents", hero_tree or "Talentos Heroicos"),
+                ):
+                    for tal in loadout.get(branch_key, []):
+                        t_name = tal.get("tooltip", {}).get("talent", {}).get("name", "")
+                        rank = tal.get("rank", 1)
+                        if t_name:
+                            selected_talents.append(
+                                {
+                                    "tree_name": branch_label,
+                                    "talent_name": t_name,
+                                    "ranks": f"Rango {rank}",
+                                }
+                            )
 
     return {
         "char_slug": char_slug,
         "items": items,
         "active_sets": active_sets,
         "active_spec": active_spec_name,
-        "hero_tree": hero_tree_name,
         "talents": selected_talents,
     }
 
@@ -208,7 +252,7 @@ def sync_character_armory_to_db(
     character_name: str = "",
     region: str = "us",
 ) -> dict:
-    """Actualiza GearItem, TalentStep y ServerRule en Neon respetando models.py."""
+    """Actualiza GearItem, TalentStep y ServerRule en Neon."""
     data = fetch_blizzard_armory_data(
         armory_url_or_realm=armory_url_or_realm,
         character_name=character_name,
@@ -222,7 +266,6 @@ def sync_character_armory_to_db(
         raise ValueError("La Armeria devolvio 0 objetos equipados.")
 
     with rx.session() as session:
-        # 1. Reemplazar piezas del rol principal (role_set="primary")
         session.execute(
             delete(GearItem).where(
                 GearItem.character_id == character_id,
@@ -255,7 +298,6 @@ def sync_character_armory_to_db(
                 )
             )
 
-        # 2. Actualizar talentos activos en TalentStep
         if talents:
             session.execute(
                 delete(TalentStep).where(TalentStep.character_id == character_id)
@@ -265,24 +307,20 @@ def sync_character_armory_to_db(
                 session.add(
                     TalentStep(
                         character_id=character_id,
-                        level_range=f"Nodo {idx}",
+                        level_range=f"Punto {idx}",
                         tree_name=tal["tree_name"],
                         talent_name=tal["talent_name"],
                         ranks=tal["ranks"],
-                        impact_note=f"Build activa sincronizada ({spec_note})",
+                        impact_note=f"Build activa ({spec_note})",
                         is_unlocked=True,
                     )
                 )
 
-        # 3. Guardar sets activos en ServerRule (usando category y content)
         context_parts = []
         if active_sets:
             context_parts.append("Sets activos: " + "; ".join(active_sets))
         if data["active_spec"]:
-            spec_info = f"Especializacion activa: {data['active_spec']}"
-            if data["hero_tree"]:
-                spec_info += f" ({data['hero_tree']})"
-            context_parts.append(spec_info)
+            context_parts.append(f"Distribución de talentos: {data['active_spec']}")
 
         if context_parts:
             rule_title = f"Sincronizacion Armeria ({data['char_slug']})"
