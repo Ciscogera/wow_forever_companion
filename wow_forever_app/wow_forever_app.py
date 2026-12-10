@@ -1,5 +1,6 @@
 import asyncio
 import reflex as rx
+from wow_forever_app.armory_sync import sync_character_armory_to_db
 from sqlmodel import select
 from .components import (
     add_macro_modal,
@@ -239,6 +240,7 @@ class AppState(rx.State):
     macro_category: str = "Combate"
     macro_code: str = ""
     macro_usage_note: str = ""
+
 
     # ==========================================================================
     # SETTERS EXPLICITOS (REQUERIDOS POR REFLEX 0.9+)
@@ -549,6 +551,7 @@ class AppState(rx.State):
     # ==========================================================================
     # GESTION DE EQUIPO INDIVIDUAL Y POR LOTE
     # ==========================================================================
+
 
     @rx.event
     def toggle_gear_role(self, gear_id: int):
@@ -1183,11 +1186,70 @@ class AppState(rx.State):
             ]
             self.is_thinking = False
 
+    armory_input: str = ""
+    armory_char_fallback: str = ""
+    is_syncing_armory: bool = False
+
+    def set_armory_input(self, value: str) -> None:
+        self.armory_input = value
+
+    def set_armory_char_fallback(self, value: str) -> None:
+        self.armory_char_fallback = value
+
+    @rx.event(background=True)
+    async def sync_from_armory(self):
+        async with self:
+            if self.is_syncing_armory or self.is_analyzing_gear:
+                return
+            target = self.armory_input.strip()
+            fallback_name = (
+                self.armory_char_fallback.strip()
+                or (self.current_character.name if self.current_character else "")
+            )
+            cid = self.selected_char_id
+
+            if not target:
+                yield rx.toast.error(
+                    "Pega la URL de la Armeria o escribe el nombre del reino."
+                )
+                return
+
+            self.is_syncing_armory = True
+
+        error_msg = ""
+        stats = {}
+        fresh_data = None
+        try:
+            stats = await asyncio.to_thread(
+                sync_character_armory_to_db,
+                cid,
+                target,
+                fallback_name,
+            )
+            fresh_data = await asyncio.to_thread(_fetch_all_data_sync, cid)
+        except Exception as exc:
+            error_msg = str(exc)
+        finally:
+            async with self:
+                self.is_syncing_armory = False
+                if not error_msg and fresh_data is not None:
+                    self._apply_fetched_data(fresh_data)
+
+        if error_msg:
+            yield rx.toast.error(f"Error en Armeria: {error_msg}")
+            return
+
+        yield rx.toast.success(
+            f"Sincronizados {stats.get('items_count', 0)} objetos, "
+            f"{stats.get('sets_count', 0)} sets y "
+            f"{stats.get('talents_count', 0)} talentos. Analizando con Gemini..."
+        )
+        yield AppState.run_automatic_gear_audit
+
 
 # ==============================================================================
 # INTERFAZ PRINCIPAL Y ORQUESTACION DE VISTAS
 # ==============================================================================
-
 
 def _header_bar() -> rx.Component:
     """Cabecera tematica con selector multi-personaje y control de nivel dinamico."""
@@ -1326,6 +1388,7 @@ def index() -> rx.Component:
                     rx.box(
                         rx.tabs.content(
                             armory_panel(
+                                
                                 primary_gear=AppState.primary_gear,
                                 secondary_gear=AppState.secondary_gear,
                                 urgent_count=AppState.urgent_gear_count,

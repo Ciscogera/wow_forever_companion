@@ -2,6 +2,35 @@ import reflex as rx
 from ..models import GearItem, SetAnalysisSummary
 from .svg_icons import icon_claw, icon_leaf, icon_shield_alert
 
+def armory_sync_bar() -> rx.Component:
+    from wow_forever_app.wow_forever_app import AppState
+    return rx.hstack(
+        rx.input(
+            placeholder="Pega la URL de Armeria (o escribe el reino)",
+            value=AppState.armory_input,
+            on_change=AppState.set_armory_input,
+            width="320px",
+        ),
+        rx.input(
+            placeholder="Nombre PJ (opcional si usas URL)",
+            value=AppState.armory_char_fallback,
+            on_change=AppState.set_armory_char_fallback,
+            width="210px",
+        ),
+        rx.button(
+            rx.cond(
+                AppState.is_syncing_armory,
+                "Sincronizando...",
+                "Sincronizar Armeria",
+            ),
+            on_click=AppState.sync_from_armory,
+            disabled=AppState.is_syncing_armory | AppState.is_analyzing_gear,
+            color_scheme="amber",
+        ),
+        spacing="2",
+        wrap="wrap",
+        align="center",
+    )
 
 def _audit_label(status: rx.Var[str]) -> rx.Component:
     """Convierte el codigo interno de auditoria en etiqueta legible en espanol."""
@@ -197,6 +226,7 @@ def armory_panel(
                             background="rgba(239, 68, 68, 0.14)",
                             border="1px solid rgba(239, 68, 68, 0.4)",
                         ),
+                        armory_sync_bar(),
                         rx.button(
                             "Re-analizar Set",
                             size="2",
